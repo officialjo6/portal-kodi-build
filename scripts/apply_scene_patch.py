@@ -132,3 +132,7 @@ edit(ios / 'Info.plist.in', '\t<key>CFBundleVersion</key>', '''\t<key>UIApplicat
 # --- Deployment target 12 -> 15
 edit(root / 'tools/depends/configure.ac', '            target_minver="12.0"', '            target_minver="15.0"')
 print('scene patch applied')
+
+# --- Toolchain fixes for Xcode 27 (build-only, no effect on the app)
+# Native CMake 3.26.4 does not compile against SDK 27's curl headers with --system-curl; use its bundled curl.
+edit(root / 'tools/depends/native/cmake/Makefile', 'CONFIGURE=./bootstrap --prefix=$(NATIVEPREFIX) --system-curl', 'CONFIGURE=./bootstrap --prefix=$(NATIVEPREFIX)')
