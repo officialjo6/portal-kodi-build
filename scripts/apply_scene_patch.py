@@ -162,3 +162,238 @@ edit(root / 'tools/depends/target/harfbuzz/Makefile', '$(TARBALLS_LOCATION)/$(AR
 edit(root / 'tools/depends/target/libffi/Makefile', 'CONFIGURE= ./configure --prefix=$(PREFIX)', 'CONFIGURE= ./configure gcc_cv_as_cfi_pseudo_op=no --prefix=$(PREFIX)')
 # Xcode 27 rejects an iOS deployment target of 11.0 in the generated project.
 edit(root / 'tools/depends/target/Toolchain.cmake.in', 'CMAKE_XCODE_ATTRIBUTE_IPHONEOS_DEPLOYMENT_TARGET 11.0', 'CMAKE_XCODE_ATTRIBUTE_IPHONEOS_DEPLOYMENT_TARGET 15.0')
+
+
+# ===================== Round 2: sizing (UI shrinks to ~71%) and keyboard crash hardening =====================
+ctl_h, ctl_m = ios / 'XBMCController.h', ios / 'XBMCController.mm'
+gl_h, gl_m = ios / 'IOSEAGLView.h', ios / 'IOSEAGLView.mm'
+win_h, win_m = root / 'xbmc/windowing/ios/WinSystemIOS.h', root / 'xbmc/windowing/ios/WinSystemIOS.mm'
+
+# Don't pin the window to the connect-time scene size; a scene window follows its scene (fold/unfold) by itself.
+edit(ctl_m, '    m_window = [[UIWindow alloc] initWithWindowScene:scene];\n    m_window.frame = scene.coordinateSpace.bounds;\n',
+     '    m_window = [[UIWindow alloc] initWithWindowScene:scene];\n')
+
+# --- GL view follows its superview (= window-sized controller view), not UIScreen/mode sizes
+edit(gl_h, '- (void) setScreen:(UIScreen *)screen withFrameBufferResize:(BOOL)resize;',
+     '- (void) setScreen:(UIScreen *)screen withFrameBufferResize:(BOOL)resize;\n- (void) resizeFrameBuffer;')
+edit(gl_m, '''  auto frame = currentScreen.bounds;
+  CAEAGLLayer *eaglLayer = (CAEAGLLayer *)[self layer];
+  //allow a maximum framebuffer size of 1080p
+  //needed for tvout on iPad3/4 and iphone4/5 and maybe AppleTV3
+  if(frame.size.width * frame.size.height > 2073600)
+    return;
+  //resize the layer - ios will delay this
+  //and call layoutSubviews when its done with resizing
+  //so the real framebuffer resize is done there then ...
+  if(framebufferWidth != frame.size.width ||
+     framebufferHeight != frame.size.height )
+  {
+    framebufferResizeRequested = TRUE;
+    [eaglLayer setFrame:frame];
+  }
+''', '''  // UIScene: the drawable is the size of the window-sized controller view, never the UIScreen/mode size
+  CGRect frame = self.superview ? self.superview.bounds : (self.window ? self.window.bounds : currentScreen.bounds);
+  if (frame.size.width <= 0 || frame.size.height <= 0)
+    return;
+  //allow a maximum framebuffer size of 1080p
+  //needed for tvout on iPad3/4 and iphone4/5 and maybe AppleTV3
+  if(frame.size.width * frame.size.height > 2073600)
+    return;
+  //resize the view - ios will delay the layer resize
+  //and call layoutSubviews when its done with resizing
+  //so the real framebuffer resize is done there then ...
+  CGFloat scale = self.contentScaleFactor > 0 ? self.contentScaleFactor : 1.0;
+  BOOL changed = !CGRectEqualToRect(self.frame, frame) ||
+                 (framebufferWidth > 0 && (fabs(framebufferWidth - frame.size.width * scale) > 1 ||
+                                           fabs(framebufferHeight - frame.size.height * scale) > 1));
+  if (changed)
+  {
+    framebufferResizeRequested = TRUE;
+    self.frame = frame;
+    [self setNeedsLayout];
+  }
+''')
+
+# --- controller: keep GL view == view bounds, tell Kodi when the size changes
+edit(ctl_h, '- (void)setGUIInsetsFromMainThread:(BOOL)isMainThread;',
+     '- (void)setGUIInsetsFromMainThread:(BOOL)isMainThread;\n- (void)syncGLViewToViewBounds;')
+edit(ctl_m, '''-(void)viewDidLoad
+{
+  [super viewDidLoad];
+}
+''', '''-(void)viewDidLoad
+{
+  [super viewDidLoad];
+}
+//--------------------------------------------------------------
+// UIScene: the window (and so this view) changes size with the scene (fold/unfold, split view...).
+// The GL drawable and Kodi's display resolution always follow the view, never UIScreen modes.
+- (void)syncGLViewToViewBounds
+{
+  if (!m_glView || !self.isViewLoaded)
+    return;
+  [m_glView resizeFrameBuffer];
+  if (g_xbmcController == self && m_glView.isXBMCAlive)
+  {
+    auto winSystem = dynamic_cast<CWinSystemIOS*>(CServiceBroker::GetWinSystem());
+    if (winSystem)
+      winSystem->OnViewSizeChanged();
+  }
+}
+//--------------------------------------------------------------
+- (void)viewDidLayoutSubviews
+{
+  [super viewDidLayoutSubviews];
+  [self syncGLViewToViewBounds];
+}
+//--------------------------------------------------------------
+- (void)viewWillTransitionToSize:(CGSize)size
+       withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)coordinator
+{
+  [super viewWillTransitionToSize:size withTransitionCoordinator:coordinator];
+  [coordinator animateAlongsideTransition:nil
+                               completion:^(id<UIViewControllerTransitionCoordinatorContext> context) {
+                                 [self syncGLViewToViewBounds];
+                               }];
+}
+''')
+edit(m, '''- (void)sceneDidBecomeActive:(UIScene*)scene''', '''- (void)windowScene:(UIWindowScene*)windowScene
+    didUpdateCoordinateSpace:(id<UICoordinateSpace>)previousCoordinateSpace
+        interfaceOrientation:(UIInterfaceOrientation)previousInterfaceOrientation
+             traitCollection:(UITraitCollection*)previousTraitCollection
+{
+  [g_xbmcController syncGLViewToViewBounds];
+}
+
+- (void)sceneDidBecomeActive:(UIScene*)scene''')
+
+# --- screen manager: never change the built-in display's UIScreenMode (it shrinks the app on the Duo)
+edit(ios / 'IOSScreenManager.mm', '''    //set new screen mode
+    [newScreen setCurrentMode:mode];
+
+    //mode couldn't be applied to external screen
+    //wonkey screen!
+    if([newScreen currentMode] != mode)
+    {
+      NSLog(@"Error setting screen mode!");
+      screenChangeEvent.Set();
+      return;
+    }
+''', '''    // The built-in display keeps its own mode (UIScene sizing comes from the window); only external screens switch modes.
+    if (newScreen != UIScreen.mainScreen)
+    {
+      //set new screen mode
+      [newScreen setCurrentMode:mode];
+
+      //mode couldn't be applied to external screen
+      //wonkey screen!
+      if([newScreen currentMode] != mode)
+      {
+        NSLog(@"Error setting screen mode!");
+        screenChangeEvent.Set();
+        return;
+      }
+    }
+''')
+
+# --- window system: Kodi's resolution for the built-in display is the view's pixel size
+edit(win_h, '  void MoveToTouchscreen();', '  void MoveToTouchscreen();\n  void OnViewSizeChanged();')
+edit(win_m, '''  int screenIdx = GetDisplayIndexFromSettings();
+
+  //get the mode to pass to the controller
+  UIScreenMode *newMode''', '''  int screenIdx = GetDisplayIndexFromSettings();
+
+  // built-in display: the drawable already is the window size; no UIScreenMode switch (see SCENE_NOTES.md)
+  if (screenIdx == 0 && ![[IOSScreenManager sharedInstance] isExternalScreen])
+    return true;
+
+  //get the mode to pass to the controller
+  UIScreenMode *newMode''')
+edit(win_m, '''  UIScreen *aScreen = [[UIScreen screens]objectAtIndex:screenIdx];
+  //found external screen
+''', '''  UIScreen *aScreen = [[UIScreen screens]objectAtIndex:screenIdx];
+  if (screenIdx == 0)
+  {
+    // built-in display: one entry, the window's pixel size (the UIScreenModes can be smaller than the window)
+    if (m_internalTouchscreenResolutionWidth > 0 && m_internalTouchscreenResolutionHeight > 0)
+    {
+      UpdateDesktopResolution(res, CONST_TOUCHSCREEN, m_internalTouchscreenResolutionWidth,
+                              m_internalTouchscreenResolutionHeight, refreshrate, 0);
+      CServiceBroker::GetWinSystem()->GetGfxContext().ResetOverscan(res);
+      CDisplaySettings::GetInstance().AddResolutionInfo(res);
+      return;
+    }
+  }
+  //found external screen
+''')
+edit(win_m, '''void CWinSystemIOS::UpdateResolutions()''', '''// The window/view changed size (fold/unfold, rotation): make Kodi's desktop resolution the new pixel size.
+void CWinSystemIOS::OnViewSizeChanged()
+{
+  if (!m_bWindowCreated || [[IOSScreenManager sharedInstance] isExternalScreen])
+    return;
+  CGSize size = [g_xbmcController getScreenSize];
+  int w = static_cast<int>(size.width + 0.5);
+  int h = static_cast<int>(size.height + 0.5);
+  if (w <= 0 || h <= 0 || (w == m_internalTouchscreenResolutionWidth && h == m_internalTouchscreenResolutionHeight))
+    return;
+  m_internalTouchscreenResolutionWidth = w;
+  m_internalTouchscreenResolutionHeight = h;
+
+  auto& gfx = GetGfxContext();
+  RESOLUTION current = gfx.GetVideoResolution();
+  UpdateDesktopResolution(CDisplaySettings::GetInstance().GetResolutionInfo(RES_DESKTOP), CONST_TOUCHSCREEN, w, h, 0.0, 0);
+  if (current > RES_DESKTOP)
+    UpdateDesktopResolution(CDisplaySettings::GetInstance().GetResolutionInfo(current), CONST_TOUCHSCREEN, w, h, 0.0, 0);
+  [g_xbmcController setGUIInsetsFromMainThread:YES];
+  // posted, never sent: this runs on the main thread and Kodi's thread may be waiting for it
+  CServiceBroker::GetAppMessenger()->PostMsg(TMSG_SETVIDEORESOLUTION, current, 1);
+}
+
+void CWinSystemIOS::UpdateResolutions()''')
+
+# ===================== keyboard path hardening =====================
+edit(ctl_m, '  unichar currentKey = [text characterAtIndex:0];', '  if (text.length == 0)\n    return;\n  unichar currentKey = [text characterAtIndex:0];')
+edit(ctl_m, '''- (CGRect)fullscreenSubviewFrame
+{
+  return UIEdgeInsetsInsetRect(self.view.bounds, m_window.safeAreaInsets);''', '''- (CGRect)fullscreenSubviewFrame
+{
+  if (!self.isViewLoaded)
+    return CGRectZero;
+  return UIEdgeInsetsInsetRect(self.view.bounds, self.view.safeAreaInsets);''')
+edit(ctl_m, '''- (void) activateKeyboard:(UIView *)view
+{
+  [self.view addSubview:view];
+  m_glView.userInteractionEnabled = NO;''', '''- (void) activateKeyboard:(UIView *)view
+{
+  if (!view || !self.isViewLoaded)
+    return;
+  view.frame = [self fullscreenSubviewFrame];
+  view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+  [self.view addSubview:view];
+  m_glView.userInteractionEnabled = NO;''')
+edit(ctl_m, '''- (void) deactivateKeyboard:(UIView *)view
+{
+  [view removeFromSuperview];''', '''- (void) deactivateKeyboard:(UIView *)view
+{
+  [view removeFromSuperview];''')
+edit(ios / 'IOSKeyboardView.mm', '''  auto keyboardFrame = [notification.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
+  // although converting isn't really necessary in our case, as the holder view occupies
+  // the whole screen, technically it's more correct
+  auto convertedFrame = [self convertRect:keyboardFrame
+                      fromCoordinateSpace:UIScreen.mainScreen.coordinateSpace];''', '''  NSValue* frameValue = notification.userInfo[UIKeyboardFrameEndUserInfoKey];
+  if (![frameValue isKindOfClass:NSValue.class])
+    return;
+  auto keyboardFrame = frameValue.CGRectValue;
+  // UIScene: the keyboard frame is in the coordinate space of the screen of this view's scene,
+  // UIScreen.mainScreen can be nil/another screen (convertRect with a nil space throws)
+  UIScreen* screen = self.window.windowScene.screen ?: self.window.screen ?: UIScreen.mainScreen;
+  if (!screen || !self.window)
+    return;
+  auto convertedFrame = [self convertRect:keyboardFrame fromCoordinateSpace:screen.coordinateSpace];''')
+edit(root / 'xbmc/platform/darwin/ios-common/DarwinEmbedKeyboard.mm', '''  // we are in xbmc main thread or python module thread.
+  @autoreleasepool
+  {''', '''  // we are in xbmc main thread or python module thread.
+  if (!g_xbmcController)
+    return false;
+  @autoreleasepool
+  {''')

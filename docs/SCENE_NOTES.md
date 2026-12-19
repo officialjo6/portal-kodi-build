@@ -1,0 +1,30 @@
+# Kodi 21.3 iOS UIScene patch: notes (all edits are in scripts/apply_scene_patch.py)
+
+## Bug 1: UI shrinks to the top-left ~71% after a few seconds (iPhone Duo, iOS 27.3)
+Device report: window 951x669 pt, but controller view / GL view 678x466 pt and Kodi desktop mode 2034x1398 px (678x466 @3x).
+Causes in the stock source:
+- `IOSScreenManager.mm:79` `setScreen:withMode:` calls `[UIScreen setCurrentMode:]` on the built-in screen with a mode picked from
+  `UIScreen.availableModes` (`WinSystemIOS.mm:198 getModeForResolution`, `:296 FillInVideoModes`). On the Duo the available mode
+  (2034x1398) is smaller than the window; applying it shrinks the app's content area.
+- `IOSEAGLView.mm:61 resizeFrameBuffer` sized the GL view from `currentScreen.bounds` and compared pixel sizes with point sizes.
+- Kodi's resolution list for screen 0 came from UIScreenModes, so the GUI viewport (`ResetRenderSystem(res.w,res.h)`) was smaller than the drawable.
+- Nothing reacted to scene size changes (fold/unfold).
+Changes:
+- `IOSScreenManager.setScreen:withMode:` no longer changes the mode of `UIScreen.mainScreen` (external screens unchanged).
+- `CWinSystemIOS::SwitchToVideoMode` returns early for the built-in display; `FillInVideoModes(0)` lists one entry = the view's pixel size.
+- `IOSEAGLView.resizeFrameBuffer` sizes the GL view to `superview.bounds` (the window-sized controller view) and compares pixels with pixels.
+- `XBMCController.syncGLViewToViewBounds` runs from `viewDidLayoutSubviews`, `viewWillTransitionToSize:` and
+  `-[XBMCSceneDelegate windowScene:didUpdateCoordinateSpace:...]`; it resizes the GL view and calls the new
+  `CWinSystemIOS::OnViewSizeChanged()`, which updates RES_DESKTOP (and the current entry) to the new pixel size, re-applies GUI insets and
+  PostMsg(TMSG_SETVIDEORESOLUTION) (posted, not sent: the main thread must never wait on Kodi's thread).
+- The window is no longer given an explicit frame at scene connect; `initWithWindowScene:` windows follow their scene.
+
+## Bug 2: crash when the on-screen keyboard opens (Search)
+Cause not confirmed (no crash log). Audited every keyboard-path use of screen/window APIs and hardened:
+- `IOSKeyboardView.mm:105 keyboardDidChangeFrame`: converted with `UIScreen.mainScreen.coordinateSpace` (a nil space throws). Now uses the view's
+  window scene screen, with nil checks on the notification payload and the window.
+- `XBMCController.mm:706 fullscreenSubviewFrame` used `m_window.safeAreaInsets`; now `self.view.safeAreaInsets`, and returns CGRectZero if the view is not loaded.
+- `activateKeyboard:` now nil-checks, sizes the keyboard view to the controller view and gives it flexible autoresizing.
+- `insertText:` crashed on an empty string (`characterAtIndex:0`); now ignored.
+- `DarwinEmbedKeyboard.mm ShowAndGetInput` returns false if `g_xbmcController` is nil.
+If it still crashes, get the log: Settings > Privacy & Security > Analytics & Improvements > Analytics Data > Kodi-*.ips (top frames).
