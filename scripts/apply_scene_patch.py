@@ -214,6 +214,17 @@ edit(gl_m, '''  auto frame = currentScreen.bounds;
   }
 ''')
 
+# --- no safe-area insets in the GUI: the skin draws its own margins. Stock code applied the window's safe area (and
+# kept a stale value when it became zero), which on the iPhone Duo's outer screen shoved and shrank the whole UI
+# (content started ~15% in from the left and was 14% narrower) and left stale insets after fold/unfold.
+edit(ctl_m, """  // apply safe area to Kodi GUI
+  UIEdgeInsets __block insets;""", """  // Portal: the skin draws its own margins, so Kodi gets no GUI insets on the built-in screen.
+  guiInsets = EdgeInsets{};
+  if (YES)
+    return;
+  // apply safe area to Kodi GUI
+  UIEdgeInsets __block insets;""")
+
 # --- controller: keep GL view == view bounds, tell Kodi when the size changes
 edit(ctl_h, '- (void)setGUIInsetsFromMainThread:(BOOL)isMainThread;',
      '- (void)setGUIInsetsFromMainThread:(BOOL)isMainThread;\n- (void)syncGLViewToViewBounds;')
