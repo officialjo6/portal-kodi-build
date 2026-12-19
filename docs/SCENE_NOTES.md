@@ -38,3 +38,11 @@ If it still crashes, get the log: Settings > Privacy & Security > Analytics & Im
   built-in display is now always bounds*screenScale, the same factor as the GL view's contentScaleFactor.
 - Breadcrumbs (NSLog, prefix `[scene]`): tap points with view size/scale/touch count, `activateKeyboard`, every view/GL resync, and an
   uncaught-exception handler that logs name, reason and call stack.
+
+## Round 4: the real crash (Kodi-2026-12-18-211339.ips)
+SIGSEGV, KERN_INVALID_ADDRESS 0x0, thread `keyboard`, top frame `CDarwinEmbedKeyboard::ShowAndGetInput` (+536), called from
+`CGUIDialogKeyboardTouch::Process`. Cause: `typedString = m_impl->g_pKeyboard.text.UTF8String;` builds a std::string from a nil
+`UTF8String` (UITextField.text was nil). Same pattern in `-[KeyboardView textChanged:]` (fireCallback) and a CLog argument in `setKeyboardText:`.
+Changes (DarwinEmbedKeyboard.mm / DarwinEmbedKeyboardView.mm): a nil-safe NSString to std::string conversion; the view is held in a local
+strong variable after the lock is released instead of re-reading `m_impl->g_pKeyboard`; `-text` never returns nil; breadcrumb logs for
+view creation and for `becomeFirstResponder` (result, text field window, superview) to show whether the field was really attached.

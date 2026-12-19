@@ -437,3 +437,73 @@ edit(ios / 'XBMCApplication.mm', '''    signal(SIGPIPE, SigPipeHandler);
       NSLog(@"[scene] UNCAUGHT %@: %@\\n%@", e.name, e.reason, e.callStackSymbols);
     });
 ''')
+
+
+# ===================== Round 4: crash log Kodi-2026-12-18-211339.ips =====================
+# SIGSEGV at 0x0 in CDarwinEmbedKeyboard::ShowAndGetInput (thread 'keyboard'): std::string was built from a nil
+# UTF8String (UITextField.text can be nil). Same pattern in textChanged: and the setKeyboardText: log line.
+emb = root / 'xbmc/platform/darwin/ios-common'
+edit(emb / 'DarwinEmbedKeyboard.mm', '''      if (!keyboardView)
+        return false;
+      m_impl->g_pKeyboard = keyboardView;''', '''      if (!keyboardView)
+        return false;
+      m_impl->g_pKeyboard = keyboardView;
+      NSLog(@"[scene] keyboard view created %@ frame %@", keyboardView, NSStringFromCGRect(keyboardView.frame));''')
+edit(emb / 'DarwinEmbedKeyboard.mm', '''    [m_impl->g_pKeyboard setHidden:bHiddenInput];
+    [m_impl->g_pKeyboard setHeading:@(heading.c_str())];
+    m_impl->g_pKeyboard.darwinEmbedKeyboard = this; // for calling back
+    bool confirmed = false;
+    if (!m_canceled)
+    {
+      [m_impl->g_pKeyboard setCancelFlag:&m_canceled];
+      // workaround for multiple keyboardviews running quickly - race condition
+      sleep(1);
+
+      [m_impl->g_pKeyboard activate]; // blocks and shows keyboard
+      // user is done - get resulted text and confirmation
+      confirmed = [m_impl->g_pKeyboard isConfirmed];
+      if (confirmed)
+        typedString = m_impl->g_pKeyboard.text.UTF8String;
+    }''', '''    // keep our own strong reference: m_impl->g_pKeyboard can be reset by another thread
+    KEYBOARDVIEW_CLASS* keyboard = m_impl->g_pKeyboard;
+    [keyboard setHidden:bHiddenInput];
+    [keyboard setHeading:@(heading.c_str())];
+    keyboard.darwinEmbedKeyboard = this; // for calling back
+    bool confirmed = false;
+    if (!m_canceled)
+    {
+      [keyboard setCancelFlag:&m_canceled];
+      // workaround for multiple keyboardviews running quickly - race condition
+      sleep(1);
+
+      [keyboard activate]; // blocks and shows keyboard
+      // user is done - get resulted text and confirmation
+      confirmed = [keyboard isConfirmed];
+      if (confirmed)
+      {
+        // UITextField.text (and so UTF8String) can be nil; std::string(nullptr) crashes
+        NSString* text = keyboard.text;
+        const char* utf8 = text.UTF8String;
+        typedString = utf8 ? utf8 : "";
+      }
+    }''')
+edit(emb / 'DarwinEmbedKeyboardView.mm', '''  dispatch_sync(dispatch_get_main_queue(), ^{
+    result = m_inputTextField.text;
+  });
+  return result;''', '''  dispatch_sync(dispatch_get_main_queue(), ^{
+    result = m_inputTextField.text;
+  });
+  return result ?: @"";''')
+edit(emb / 'DarwinEmbedKeyboardView.mm', '''  if (m_darwinEmbedKeyboard)
+    m_darwinEmbedKeyboard->fireCallback(m_inputTextField.text.UTF8String);''', '''  if (m_darwinEmbedKeyboard)
+  {
+    const char* utf8 = m_inputTextField.text.UTF8String;
+    m_darwinEmbedKeyboard->fireCallback(utf8 ? utf8 : "");
+  }''')
+edit(emb / 'DarwinEmbedKeyboardView.mm', '''  CLog::Log(LOGDEBUG, "{}: {}, {}", __PRETTY_FUNCTION__, aText.UTF8String, closeKeyboard);''',
+     '''  CLog::Log(LOGDEBUG, "{}: {}, {}", __PRETTY_FUNCTION__, aText.UTF8String ? aText.UTF8String : "", closeKeyboard);''')
+# keyboard really shows? breadcrumb after activation attempt (text field must be in a window to become first responder)
+edit(emb / 'DarwinEmbedKeyboardView.mm', '''    [m_inputTextField becomeFirstResponder];
+    keyboardFinishedEvent.Reset();''', '''    BOOL became = [m_inputTextField becomeFirstResponder];
+    NSLog(@"[scene] keyboard becomeFirstResponder=%d window=%@ superview=%@", became, m_inputTextField.window, self.superview);
+    keyboardFinishedEvent.Reset();''')
