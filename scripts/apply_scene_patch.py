@@ -397,3 +397,43 @@ edit(root / 'xbmc/platform/darwin/ios-common/DarwinEmbedKeyboard.mm', '''  // we
     return false;
   @autoreleasepool
   {''')
+
+
+# ===================== Round 3: touch crash hardening + breadcrumbs =====================
+# -[UIGestureRecognizer locationOfTouch:0 inView:] throws NSRangeException when numberOfTouches == 0; the tap handler
+# (which fires for almost every touch, incl. Search) did not guard it.
+edit(ctl_m, '''    CGPoint point = [sender locationOfTouch:0 inView:m_glView];
+    point.x *= screenScale;
+    point.y *= screenScale;
+    //NSLog(@"%s singleTap", __PRETTY_FUNCTION__);''', '''    CGPoint point = sender.numberOfTouches > 0 ? [sender locationOfTouch:0 inView:m_glView]
+                                               : [sender locationInView:m_glView];
+    NSLog(@"[scene] tap at %.1f,%.1f (view %.0fx%.0f, scale %.2f, touches %lu)", point.x, point.y,
+          m_glView.bounds.size.width, m_glView.bounds.size.height, screenScale,
+          static_cast<unsigned long>(sender.numberOfTouches));
+    point.x *= screenScale;
+    point.y *= screenScale;
+    //NSLog(@"%s singleTap", __PRETTY_FUNCTION__);''')
+edit(ctl_m, '''    UITouch *touch = (UITouch *)[[touches allObjects] objectAtIndex:0];
+    CGPoint point = [touch locationInView:m_glView];''', '''    UITouch *touch = (UITouch *)[[touches allObjects] firstObject];
+    if (!touch)
+      return;
+    CGPoint point = [touch locationInView:m_glView];''')
+# breadcrumbs around keyboard activation / resize
+edit(ctl_m, '''  if (!view || !self.isViewLoaded)
+    return;
+  view.frame''', '''  NSLog(@"[scene] activateKeyboard view=%@ loaded=%d window=%@", view, self.isViewLoaded, self.view.window);
+  if (!view || !self.isViewLoaded)
+    return;
+  view.frame''')
+edit(ctl_m, '''  [m_glView resizeFrameBuffer];
+  if (g_xbmcController == self''', '''  NSLog(@"[scene] sync view=%@ window=%@ gl=%@ scale=%.2f", NSStringFromCGRect(self.view.bounds),
+        NSStringFromCGRect(self.view.window.bounds), NSStringFromCGRect(m_glView.frame), screenScale);
+  [m_glView resizeFrameBuffer];
+  if (g_xbmcController == self''')
+# log uncaught exceptions with their stack (readable in the Analytics .ips / Console)
+edit(ios / 'XBMCApplication.mm', '''    signal(SIGPIPE, SigPipeHandler);
+''', '''    signal(SIGPIPE, SigPipeHandler);
+    NSSetUncaughtExceptionHandler([](NSException* e) {
+      NSLog(@"[scene] UNCAUGHT %@: %@\\n%@", e.name, e.reason, e.callStackSymbols);
+    });
+''')

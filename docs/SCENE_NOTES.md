@@ -28,3 +28,13 @@ Cause not confirmed (no crash log). Audited every keyboard-path use of screen/wi
 - `insertText:` crashed on an empty string (`characterAtIndex:0`); now ignored.
 - `DarwinEmbedKeyboard.mm ShowAndGetInput` returns false if `g_xbmcController` is nil.
 If it still crashes, get the log: Settings > Privacy & Security > Analytics & Improvements > Analytics Data > Kodi-*.ips (top frames).
+
+## Round 3 (touch crashes, device evidence: crash on almost any touch after the shrink)
+- `XBMCController.mm handleTap:` called `-[UIGestureRecognizer locationOfTouch:0 inView:]` without checking `numberOfTouches`;
+  it throws NSRangeException when the recognizer reports 0 touches (every other handler checks). Now falls back to `locationInView:`.
+- `touchesBegan:` used `objectAtIndex:0` on the touch set; now `firstObject` with a nil check.
+- Numbers behind the 71%: UIScreen.scale = 3.0 but nativeScale ~2.14 (2034 px / 951 pt). 2034/2853 = 0.713. Anything that sizes the GUI
+  from the mode (2034x1398) while the drawable is bounds*3 (2853x2007) draws into the top-left 71%. Kodi's resolution for the
+  built-in display is now always bounds*screenScale, the same factor as the GL view's contentScaleFactor.
+- Breadcrumbs (NSLog, prefix `[scene]`): tap points with view size/scale/touch count, `activateKeyboard`, every view/GL resync, and an
+  uncaught-exception handler that logs name, reason and call stack.
