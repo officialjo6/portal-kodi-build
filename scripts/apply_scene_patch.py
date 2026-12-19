@@ -390,13 +390,6 @@ edit(ios / 'IOSKeyboardView.mm', '''  auto keyboardFrame = [notification.userInf
   if (!screen || !self.window)
     return;
   auto convertedFrame = [self convertRect:keyboardFrame fromCoordinateSpace:screen.coordinateSpace];''')
-edit(root / 'xbmc/platform/darwin/ios-common/DarwinEmbedKeyboard.mm', '''  // we are in xbmc main thread or python module thread.
-  @autoreleasepool
-  {''', '''  // we are in xbmc main thread or python module thread.
-  if (!g_xbmcController)
-    return false;
-  @autoreleasepool
-  {''')
 
 
 # ===================== Round 3: touch crash hardening + breadcrumbs =====================
@@ -443,50 +436,6 @@ edit(ios / 'XBMCApplication.mm', '''    signal(SIGPIPE, SigPipeHandler);
 # SIGSEGV at 0x0 in CDarwinEmbedKeyboard::ShowAndGetInput (thread 'keyboard'): std::string was built from a nil
 # UTF8String (UITextField.text can be nil). Same pattern in textChanged: and the setKeyboardText: log line.
 emb = root / 'xbmc/platform/darwin/ios-common'
-edit(emb / 'DarwinEmbedKeyboard.mm', '''      if (!keyboardView)
-        return false;
-      m_impl->g_pKeyboard = keyboardView;''', '''      if (!keyboardView)
-        return false;
-      m_impl->g_pKeyboard = keyboardView;
-      NSLog(@"[scene] keyboard view created %@ frame %@", keyboardView, NSStringFromCGRect(keyboardView.frame));''')
-edit(emb / 'DarwinEmbedKeyboard.mm', '''    [m_impl->g_pKeyboard setHidden:bHiddenInput];
-    [m_impl->g_pKeyboard setHeading:@(heading.c_str())];
-    m_impl->g_pKeyboard.darwinEmbedKeyboard = this; // for calling back
-    bool confirmed = false;
-    if (!m_canceled)
-    {
-      [m_impl->g_pKeyboard setCancelFlag:&m_canceled];
-      // workaround for multiple keyboardviews running quickly - race condition
-      sleep(1);
-
-      [m_impl->g_pKeyboard activate]; // blocks and shows keyboard
-      // user is done - get resulted text and confirmation
-      confirmed = [m_impl->g_pKeyboard isConfirmed];
-      if (confirmed)
-        typedString = m_impl->g_pKeyboard.text.UTF8String;
-    }''', '''    // keep our own strong reference: m_impl->g_pKeyboard can be reset by another thread
-    KEYBOARDVIEW_CLASS* keyboard = m_impl->g_pKeyboard;
-    [keyboard setHidden:bHiddenInput];
-    [keyboard setHeading:@(heading.c_str())];
-    keyboard.darwinEmbedKeyboard = this; // for calling back
-    bool confirmed = false;
-    if (!m_canceled)
-    {
-      [keyboard setCancelFlag:&m_canceled];
-      // workaround for multiple keyboardviews running quickly - race condition
-      sleep(1);
-
-      [keyboard activate]; // blocks and shows keyboard
-      // user is done - get resulted text and confirmation
-      confirmed = [keyboard isConfirmed];
-      if (confirmed)
-      {
-        // UITextField.text (and so UTF8String) can be nil; std::string(nullptr) crashes
-        NSString* text = keyboard.text;
-        const char* utf8 = text.UTF8String;
-        typedString = utf8 ? utf8 : "";
-      }
-    }''')
 edit(emb / 'DarwinEmbedKeyboardView.mm', '''  dispatch_sync(dispatch_get_main_queue(), ^{
     result = m_inputTextField.text;
   });
@@ -502,8 +451,332 @@ edit(emb / 'DarwinEmbedKeyboardView.mm', '''  if (m_darwinEmbedKeyboard)
   }''')
 edit(emb / 'DarwinEmbedKeyboardView.mm', '''  CLog::Log(LOGDEBUG, "{}: {}, {}", __PRETTY_FUNCTION__, aText.UTF8String, closeKeyboard);''',
      '''  CLog::Log(LOGDEBUG, "{}: {}, {}", __PRETTY_FUNCTION__, aText.UTF8String ? aText.UTF8String : "", closeKeyboard);''')
-# keyboard really shows? breadcrumb after activation attempt (text field must be in a window to become first responder)
-edit(emb / 'DarwinEmbedKeyboardView.mm', '''    [m_inputTextField becomeFirstResponder];
-    keyboardFinishedEvent.Reset();''', '''    BOOL became = [m_inputTextField becomeFirstResponder];
-    NSLog(@"[scene] keyboard becomeFirstResponder=%d window=%@ superview=%@", became, m_inputTextField.window, self.superview);
-    keyboardFinishedEvent.Reset();''')
+
+
+# ===================== Round 5: crash-proof keyboard by design + generic keyboard switch =====================
+import os
+# PORTAL_GENERIC_KEYBOARD=1 (default): never use the native UIKit keyboard (CDarwinEmbedKeyboard); every text input opens
+# Kodi's own CGUIDialogKeyboardGeneric (skin DialogKeyboard.xml). Set to 0 to compare with the (hardened) native keyboard.
+GENERIC_KEYBOARD = os.environ.get('PORTAL_GENERIC_KEYBOARD', '1') != '0'
+print('generic keyboard:', GENERIC_KEYBOARD)
+if GENERIC_KEYBOARD:
+    edit(root / 'xbmc/guilib/GUIKeyboardFactory.cpp', '''  useKodiKeyboard = CDarwinEmbedKeyboard::hasExternalKeyboard();
+#endif // defined(TARGET_DARWIN_TVOS)
+#endif
+''', '''  useKodiKeyboard = CDarwinEmbedKeyboard::hasExternalKeyboard();
+#endif // defined(TARGET_DARWIN_TVOS)
+  useKodiKeyboard = true; // PORTAL_GENERIC_KEYBOARD: no native UIKit keyboard, always Kodi's own dialog
+#endif
+''')
+
+# --- native keyboard: one function, no lock held across main-queue waits, view released on the main thread,
+# every failure cancels gracefully (returns false, typedString = the current text) instead of dereferencing.
+edit(emb / 'DarwinEmbedKeyboard.mm', '''  // we are in xbmc main thread or python module thread.
+  @autoreleasepool
+  {
+    @synchronized([KeyboardView class])
+    {
+      // in case twice open keyboard.
+      if (m_impl->g_pKeyboard)
+        return false;
+
+      //create the keyboardview
+      KEYBOARDVIEW_CLASS* __block keyboardView;
+      dispatch_sync(dispatch_get_main_queue(), ^{
+        // assume we are only drawn on the mainscreen ever!
+        auto keyboardFrame = [g_xbmcController fullscreenSubviewFrame];
+        keyboardView = [[KEYBOARDVIEW_CLASS alloc] initWithFrame:keyboardFrame];
+      });
+      ////////////////////////////////////////////
+      if (!keyboardView)
+        return false;
+      m_impl->g_pKeyboard = keyboardView;
+
+      // inform the controller that the native keyboard is active
+      // basically as long as m_impl->g_pKeyboard exists...
+      [g_xbmcController nativeKeyboardActive:true];
+    }
+
+    m_pCharCallback = pCallback;
+
+    // init keyboard stuff
+    SetTextToKeyboard(initialString);
+    [m_impl->g_pKeyboard setHidden:bHiddenInput];
+    [m_impl->g_pKeyboard setHeading:@(heading.c_str())];
+    m_impl->g_pKeyboard.darwinEmbedKeyboard = this; // for calling back
+    bool confirmed = false;
+    if (!m_canceled)
+    {
+      [m_impl->g_pKeyboard setCancelFlag:&m_canceled];
+      // workaround for multiple keyboardviews running quickly - race condition
+      sleep(1);
+
+      [m_impl->g_pKeyboard activate]; // blocks and shows keyboard
+      // user is done - get resulted text and confirmation
+      confirmed = [m_impl->g_pKeyboard isConfirmed];
+      if (confirmed)
+        typedString = m_impl->g_pKeyboard.text.UTF8String;
+    }
+    @synchronized([KeyboardView class])
+    {
+      m_impl->g_pKeyboard = nil;
+      [g_xbmcController nativeKeyboardActive:false];
+    }
+    return confirmed;
+  }
+}
+''', '''  // We are on Kodi's 'keyboard' thread (or a python thread), never the UI thread. UIKit is only touched inside
+  // main-queue blocks. Any problem with the native view cancels gracefully with the current text.
+  NSLog(@"[scene] ShowAndGetInput enter main=%d controller=%@", [NSThread isMainThread], g_xbmcController);
+  if (!g_xbmcController || [NSThread isMainThread]) // dispatch_sync to main from main would deadlock
+  {
+    typedString = initialString;
+    return false;
+  }
+  @autoreleasepool
+  {
+    // Create the view on the main thread, outside of any lock (main must never wait for a lock we hold).
+    KEYBOARDVIEW_CLASS* __block keyboardView = nil;
+    dispatch_sync(dispatch_get_main_queue(), ^{
+      @try
+      {
+        if (g_xbmcController.isViewLoaded && g_xbmcController.view.window)
+          keyboardView = [[KEYBOARDVIEW_CLASS alloc] initWithFrame:[g_xbmcController fullscreenSubviewFrame]];
+        else
+          NSLog(@"[scene] keyboard: controller view is not in a window");
+      }
+      @catch (NSException* e)
+      {
+        NSLog(@"[scene] keyboard view creation threw %@: %@", e.name, e.reason);
+        keyboardView = nil;
+      }
+    });
+    if (!keyboardView)
+    {
+      typedString = initialString;
+      return false;
+    }
+    NSLog(@"[scene] keyboard view created %@ frame %@", keyboardView, NSStringFromCGRect(keyboardView.frame));
+
+    bool opened = false;
+    @synchronized([KeyboardView class])
+    {
+      // in case twice open keyboard.
+      if (!m_impl->g_pKeyboard)
+      {
+        m_impl->g_pKeyboard = keyboardView;
+        opened = true;
+      }
+    }
+    if (!opened)
+    {
+      dispatch_sync(dispatch_get_main_queue(), ^{ keyboardView = nil; }); // UIView must die on main
+      typedString = initialString;
+      return false;
+    }
+
+    // inform the controller that the native keyboard is active
+    [g_xbmcController nativeKeyboardActive:true];
+    m_pCharCallback = pCallback;
+
+    // init keyboard stuff
+    SetTextToKeyboard(initialString);
+    [keyboardView setHidden:bHiddenInput];
+    [keyboardView setHeading:@(heading.c_str())];
+    keyboardView.darwinEmbedKeyboard = this; // for calling back
+    bool confirmed = false;
+    if (!m_canceled)
+    {
+      [keyboardView setCancelFlag:&m_canceled];
+      // workaround for multiple keyboardviews running quickly - race condition
+      sleep(1);
+
+      [keyboardView activate]; // blocks and shows keyboard
+      // user is done - get resulted text and confirmation
+      confirmed = [keyboardView isConfirmed];
+      if (confirmed)
+      {
+        // UITextField.text (and so UTF8String) can be nil; std::string(nullptr) crashes
+        const char* utf8 = keyboardView.text.UTF8String;
+        typedString = utf8 ? utf8 : "";
+      }
+    }
+    keyboardView.darwinEmbedKeyboard = nullptr; // this object goes away after we return
+    @synchronized([KeyboardView class])
+    {
+      m_impl->g_pKeyboard = nil;
+    }
+    [g_xbmcController nativeKeyboardActive:false];
+    dispatch_sync(dispatch_get_main_queue(), ^{ keyboardView = nil; }); // last reference is dropped on main
+    NSLog(@"[scene] ShowAndGetInput done confirmed=%d", confirmed);
+    return confirmed;
+  }
+}
+''')
+edit(emb / 'DarwinEmbedKeyboard.mm', '''  if (!m_impl->g_pKeyboard)
+    return false;
+  [m_impl->g_pKeyboard setKeyboardText:@(text.c_str()) closeKeyboard:closeKeyboard ? YES : NO];
+  return true;''', '''  // take a strong reference under the lock: the keyboard thread resets g_pKeyboard concurrently
+  KEYBOARDVIEW_CLASS* keyboard = nil;
+  @synchronized([KeyboardView class])
+  {
+    keyboard = m_impl->g_pKeyboard;
+  }
+  if (!keyboard)
+    return false;
+  [keyboard setKeyboardText:@(text.c_str()) closeKeyboard:closeKeyboard ? YES : NO];
+  return true;''')
+
+# --- keyboard view: main-thread safe waits, no endless wait if the view never attached, @try around UIKit work
+edit(emb / 'DarwinEmbedKeyboardView.mm', '''static CEvent keyboardFinishedEvent;
+''', '''static CEvent keyboardFinishedEvent;
+
+// UIKit work runs on the main queue; dispatch_sync from the main thread itself (e.g. a text callback that sets
+// text again) would deadlock, so run inline there.
+static void KBRunOnMain(dispatch_block_t block)
+{
+  if ([NSThread isMainThread])
+    block();
+  else
+    dispatch_sync(dispatch_get_main_queue(), block);
+}
+''')
+edit(emb / 'DarwinEmbedKeyboardView.mm', '''  dispatch_sync(dispatch_get_main_queue(), ^{
+    [g_xbmcController activateKeyboard:self];
+    [self layoutIfNeeded];
+    [m_inputTextField becomeFirstResponder];
+    keyboardFinishedEvent.Reset();
+  });
+
+  // we are waiting on the user finishing the keyboard
+  while (!keyboardFinishedEvent.Wait(500ms))
+  {
+  }''', '''  KBRunOnMain(^{
+    keyboardFinishedEvent.Reset();
+    @try
+    {
+      [g_xbmcController activateKeyboard:self];
+      [self layoutIfNeeded];
+      BOOL became = [m_inputTextField becomeFirstResponder];
+      NSLog(@"[scene] keyboard becomeFirstResponder=%d window=%@ superview=%@", became, m_inputTextField.window,
+            self.superview);
+      // not attached to a window: no keyboard will ever appear and nobody would end the wait below
+      if (!self.superview || !self.window)
+        [self deactivate];
+    }
+    @catch (NSException* e)
+    {
+      NSLog(@"[scene] keyboard activate threw %@: %@", e.name, e.reason);
+      [self deactivate];
+    }
+  });
+
+  // we are waiting on the user finishing the keyboard (or Kodi cancelling it)
+  bool cancelSent = false;
+  while (!keyboardFinishedEvent.Wait(500ms))
+  {
+    if (!cancelSent && m_canceled && *m_canceled)
+    {
+      cancelSent = true;
+      NSLog(@"[scene] keyboard cancelled by Kodi");
+      dispatch_async(dispatch_get_main_queue(), ^{
+        [self deactivate];
+      });
+    }
+  }''')
+edit(emb / 'DarwinEmbedKeyboardView.mm', '''    // always called in the mainloop context
+    // detach the keyboard view from our main controller
+    [g_xbmcController deactivateKeyboard:self];
+
+    // no more notification we want to receive.
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+
+    keyboardFinishedEvent.Set();''', '''    // always called in the mainloop context
+    @try
+    {
+      // detach the keyboard view from our main controller
+      [g_xbmcController deactivateKeyboard:self];
+
+      // no more notification we want to receive.
+      [[NSNotificationCenter defaultCenter] removeObserver:self];
+    }
+    @catch (NSException* e)
+    {
+      NSLog(@"[scene] keyboard deactivate threw %@: %@", e.name, e.reason);
+    }
+    // always release the waiting keyboard thread
+    keyboardFinishedEvent.Set();''')
+edit(emb / 'DarwinEmbedKeyboardView.mm', '  dispatch_sync(dispatch_get_main_queue(), ^{\n', '  KBRunOnMain(^{\n', count=4)  # text, setKeyboardText, setHeading, setHidden
+
+# nil userInfo.description -> nullptr into fmt would crash
+edit(ios / 'IOSKeyboardView.mm', 'notification.userInfo.description.UTF8String', '(notification.userInfo.description ?: @"").UTF8String', count=2)
+
+# --- controller: take the screen from the window's scene (UIScreen.mainScreen is deprecated in scenes)
+edit(ctl_m, '''  m_glView = [[IOSEAGLView alloc] initWithFrame:self.view.bounds withScreen:UIScreen.mainScreen];''',
+     '''  UIScreen* sceneScreen = m_window.windowScene.screen ?: UIScreen.mainScreen;
+  NSLog(@"[scene] loadView bounds %@ scene %@ screen scale %.2f", NSStringFromCGRect(self.view.bounds), m_window.windowScene, sceneScreen.scale);
+  m_glView = [[IOSEAGLView alloc] initWithFrame:self.view.bounds withScreen:sceneScreen];''')
+edit(ctl_m, '  screenScale = [m_glView getScreenScale:[UIScreen mainScreen]];', '  screenScale = [m_glView getScreenScale:sceneScreen];')
+# only tell Kodi about size changes once the view is in a window (size callbacks can arrive before that)
+edit(ctl_m, '''m_glView.isXBMCAlive)
+  {
+    auto winSystem''', '''m_glView.isXBMCAlive && self.view.window)
+  {
+    auto winSystem''')
+
+# --- OnViewSizeChanged: never before the window system / render system / messenger are ready
+edit(win_m, '''  if (!m_bWindowCreated || [[IOSScreenManager sharedInstance] isExternalScreen])
+    return;
+  CGSize size''', '''  if (!m_bWindowCreated || !g_xbmcController || !CServiceBroker::GetAppMessenger() ||
+      [[IOSScreenManager sharedInstance] isExternalScreen])
+  {
+    NSLog(@"[scene] OnViewSizeChanged ignored: window system not ready");
+    return;
+  }
+  CGSize size''')
+edit(win_m, '''  RESOLUTION current = gfx.GetVideoResolution();
+''', '''  RESOLUTION current = gfx.GetVideoResolution();
+  NSLog(@"[scene] OnViewSizeChanged %dx%d current=%d", w, h, static_cast<int>(current));
+''')
+edit(win_m, '  if (current > RES_DESKTOP)\n    UpdateDesktopResolution', '  if (current > RES_DESKTOP && static_cast<size_t>(current) < CDisplaySettings::GetInstance().ResolutionInfoSize())\n    UpdateDesktopResolution')
+# UIScreen.screens index from settings may be stale (external screen gone)
+edit(win_m, '  UIScreen *aScreen = [[UIScreen screens]objectAtIndex:screenIdx];\n  if (screenIdx == 0)',
+     '  if (screenIdx < 0 || screenIdx >= static_cast<int>(UIScreen.screens.count))\n  {\n    NSLog(@"[scene] FillInVideoModes: screen index %d out of range, using 0", screenIdx);\n    screenIdx = 0;\n  }\n  UIScreen *aScreen = [[UIScreen screens]objectAtIndex:screenIdx];\n  if (screenIdx == 0)')
+edit(win_m, '  UIScreen *screen = [[UIScreen screens] objectAtIndex:screenIdx];',
+     '  if (screenIdx < 0 || screenIdx >= static_cast<int>(UIScreen.screens.count))\n    screenIdx = 0;\n  UIScreen *screen = [[UIScreen screens] objectAtIndex:screenIdx];')
+
+# --- scene delegate: breadcrumbs, @try around controller creation, disconnect / reconnect
+edit(m, '''  if (![scene isKindOfClass:UIWindowScene.class] || g_xbmcController)
+    return;
+
+  UIWindowScene* windowScene = static_cast<UIWindowScene*>(scene);
+  XBMCController* controller = [[XBMCController alloc] initWithFrame:windowScene.coordinateSpace.bounds
+                                                          withScreen:windowScene.screen
+                                                         windowScene:windowScene];
+  self.window = controller.view.window;
+  [controller startAnimation];''', '''  NSLog(@"[scene] willConnect scene=%@ existing controller=%@", scene, g_xbmcController);
+  if (![scene isKindOfClass:UIWindowScene.class] || g_xbmcController)
+    return;
+
+  UIWindowScene* windowScene = static_cast<UIWindowScene*>(scene);
+  @try
+  {
+    XBMCController* controller = [[XBMCController alloc] initWithFrame:windowScene.coordinateSpace.bounds
+                                                            withScreen:windowScene.screen
+                                                           windowScene:windowScene];
+    self.window = controller.view.window;
+    NSLog(@"[scene] controller created, window=%@", self.window);
+    [controller startAnimation];
+  }
+  @catch (NSException* e)
+  {
+    NSLog(@"[scene] controller creation threw %@: %@\\n%@", e.name, e.reason, e.callStackSymbols);
+  }''')
+edit(m, '- (void)sceneWillEnterForeground:(UIScene*)scene', '''- (void)sceneDidDisconnect:(UIScene*)scene
+{
+  // single-scene app: the controller (and Kodi's thread) outlive the scene's window, so only log it
+  NSLog(@"[scene] didDisconnect %@", scene);
+  self.window = nil;
+}
+
+- (void)sceneWillEnterForeground:(UIScene*)scene''')

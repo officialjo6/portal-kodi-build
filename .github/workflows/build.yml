@@ -1,6 +1,11 @@
 # Builds Kodi 21.3 for iOS (arm64, Release) with Xcode 27 / iOS SDK 27 and the UIScene patch, and packages an unsigned IPA.
 name: Build Kodi iOS (UIScene, SDK 27)
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      generic_keyboard:
+        description: "1 = Kodi generic on-screen keyboard (no native UIKit keyboard); 0 = native keyboard"
+        default: "1"
 env:
   DEPENDS: /Users/Shared/xbmc-depends
   TARBALLS: /Users/Shared/xbmc-tarballs
@@ -26,7 +31,7 @@ jobs:
         run: |
           mkdir -p "$KODI"
           tar xzf Kodi-21.3-Omega-source.tar.gz -C "$KODI" --strip-components=1
-          python3 scripts/apply_scene_patch.py "$KODI"
+          PORTAL_GENERIC_KEYBOARD="${{ inputs.generic_keyboard || '1' }}" python3 scripts/apply_scene_patch.py "$KODI"
       - name: Prepare depends directories
         run: |
           sudo mkdir -p "$DEPENDS" "$TARBALLS"

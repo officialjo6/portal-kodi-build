@@ -46,3 +46,12 @@ SIGSEGV, KERN_INVALID_ADDRESS 0x0, thread `keyboard`, top frame `CDarwinEmbedKey
 Changes (DarwinEmbedKeyboard.mm / DarwinEmbedKeyboardView.mm): a nil-safe NSString to std::string conversion; the view is held in a local
 strong variable after the lock is released instead of re-reading `m_impl->g_pKeyboard`; `-text` never returns nil; breadcrumb logs for
 view creation and for `becomeFirstResponder` (result, text field window, superview) to show whether the field was really attached.
+
+## Round 5: keyboard crash-proofing and the generic-keyboard switch
+- `PORTAL_GENERIC_KEYBOARD` (workflow input `generic_keyboard`, default 1): `CGUIKeyboardFactory::ShowAndGetInput` always uses
+  `CGUIDialogKeyboardGeneric` (skin `DialogKeyboard.xml`); the native UIKit keyboard is never created. `0` keeps the hardened native path.
+- Native path (when enabled): view created and released on the main queue, no lock held across main-queue waits, `SetTextToKeyboard` copies
+  the view under the lock, `dispatch_sync` to main is skipped when already on main, `@try/@catch` inside every main-queue block, no endless
+  wait if the view never attached or Kodi cancels, failures return false with the current text.
+- Scene: `[scene]` breadcrumbs for willConnect/disconnect, loadView uses the window scene's screen, size callbacks ignored until the view is in a
+  window and the window system/messenger exist, `UIScreen.screens` index is range-checked.
