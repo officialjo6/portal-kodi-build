@@ -224,6 +224,16 @@ edit(ctl_m, '''-(void)viewDidLoad
 ''', '''-(void)viewDidLoad
 {
   [super viewDidLoad];
+  // Safety net for fold/unfold: the UIKit callbacks are not reliable on the Duo, so also compare the view with
+  // Kodi's render size twice a second (cheap: both steps return at once when nothing changed).
+  static NSTimer* s_sizeWatch;
+  if (!s_sizeWatch)
+  {
+    s_sizeWatch = [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer* timer) {
+      if (g_xbmcController)
+        [g_xbmcController syncGLViewToViewBounds];
+    }];
+  }
 }
 //--------------------------------------------------------------
 // UIScene: the window (and so this view) changes size with the scene (fold/unfold, split view...).
@@ -334,7 +344,10 @@ void CWinSystemIOS::OnViewSizeChanged()
   CGSize size = [g_xbmcController getScreenSize];
   int w = static_cast<int>(size.width + 0.5);
   int h = static_cast<int>(size.height + 0.5);
-  if (w <= 0 || h <= 0 || (w == m_internalTouchscreenResolutionWidth && h == m_internalTouchscreenResolutionHeight))
+  // Compare with what the GUI is really drawing at (GetWidth/GetHeight), not with the last size we stored: a stored
+  // size can be current while the render viewport is still the old screen's (fold/unfold left the UI at 71% or 140%).
+  if (w <= 0 || h <= 0 || (w == GetGfxContext().GetWidth() && h == GetGfxContext().GetHeight() &&
+                           w == m_internalTouchscreenResolutionWidth && h == m_internalTouchscreenResolutionHeight))
     return;
   m_internalTouchscreenResolutionWidth = w;
   m_internalTouchscreenResolutionHeight = h;
