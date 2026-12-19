@@ -157,3 +157,6 @@ edit(root / 'tools/depends/target/config.site.in', '''export CCAS="--tag CC @pre
 # harfbuzz 8.3.0: meson finds sincosf in libSystem but SDK 27's headers do not declare it; use the sinf/cosf branch.
 edit(root / 'tools/depends/target/harfbuzz/Makefile', '$(TARBALLS_LOCATION)/$(ARCHIVE)\n',
      "$(TARBALLS_LOCATION)/$(ARCHIVE)\n\tcd $(PLATFORM); perl -pi -e 's/^#ifdef HAVE_SINCOSF/#if 0/' src/OT/glyf/VarCompositeGlyph.hh\n")
+# libffi's arm64 sysv.S: clang 21 rejects its CFI after the pointer-auth signing macro ("invalid CFI advance_loc expression").
+# Build without CFI pseudo-ops (only affects unwinding through libffi frames, not ctypes calls/callbacks).
+edit(root / 'tools/depends/target/libffi/Makefile', 'CONFIGURE= ./configure --prefix=$(PREFIX)', 'CONFIGURE= ./configure gcc_cv_as_cfi_pseudo_op=no --prefix=$(PREFIX)')
