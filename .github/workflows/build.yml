@@ -50,7 +50,7 @@ jobs:
       - name: Build depends
         run: |
           cd "$KODI/tools/depends"
-          make -j"$(sysctl -n hw.ncpu)" 2>&1 | tee "$GITHUB_WORKSPACE/logs/depends.log"
+          make -k -j"$(sysctl -n hw.ncpu)" 2>&1 | tee "$GITHUB_WORKSPACE/logs/depends.log"
           grep -q "Dependencies built successfully" "$GITHUB_WORKSPACE/logs/depends.log"
       - name: Save depends cache
         if: success() && steps.cache.outputs.cache-hit != 'true'

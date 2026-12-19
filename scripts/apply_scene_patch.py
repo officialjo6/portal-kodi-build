@@ -136,3 +136,5 @@ print('scene patch applied')
 # --- Toolchain fixes for Xcode 27 (build-only, no effect on the app)
 # Native CMake 3.26.4 does not compile against SDK 27's curl headers with --system-curl; use its bundled curl.
 edit(root / 'tools/depends/native/cmake/Makefile', 'CONFIGURE=./bootstrap --prefix=$(NATIVEPREFIX) --system-curl', 'CONFIGURE=./bootstrap --prefix=$(NATIVEPREFIX)')
+# zlib 1.2.13 defines fdopen() as NULL on Apple platforms, which clashes with SDK 27's <stdio.h>; include it first.
+edit(root / 'tools/depends/native/zlib/Makefile', 'CFLAGS="$(NATIVE_CFLAGS)" ./configure', 'CFLAGS="$(NATIVE_CFLAGS) -include stdio.h" ./configure')
