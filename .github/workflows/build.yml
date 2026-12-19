@@ -80,11 +80,13 @@ jobs:
           cd "$BUILD"
           xcodebuild -config Release -jobs "$(sysctl -n hw.ncpu)" \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" 2>&1 | tee "$GITHUB_WORKSPACE/logs/xcodebuild.log"
-          ls -la Release-iphoneos
+          find "$BUILD" -maxdepth 3 -name Kodi.app
       - name: Package unsigned IPA
         run: |
           rm -rf out && mkdir -p out/Payload
-          ditto "$BUILD/Release-iphoneos/Kodi.app" out/Payload/Kodi.app
+          APP=$(find "$BUILD" -maxdepth 3 -name Kodi.app -path '*Release-iphoneos*' | head -1)
+          echo "app: $APP"
+          ditto "$APP" out/Payload/Kodi.app
           (cd out && zip -qry Kodi-21.3-iPhone-arm64-scene-sdk27.ipa Payload)
           ls -la out
       - name: Verify
