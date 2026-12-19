@@ -1,0 +1,134 @@
+#!/usr/bin/env python3
+"""Adopt UIScene in Kodi 21.3 iOS (needed for SDK 27 apps). Usage: apply_scene_patch.py <kodi-source-root>. Asserts every edit."""
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+ios = root / 'xbmc/platform/darwin/ios'
+
+
+def edit(path, old, new, count=1):
+    text = path.read_bytes().decode()
+    assert text.count(old) == count, f'{path}: expected {count} of {old[:60]!r}, found {text.count(old)}'
+    path.write_bytes(text.replace(old, new).encode())
+
+
+# --- XBMCController: the window is created from the connected UIWindowScene
+c = ios / 'XBMCController.h'
+edit(c, '- (id)   initWithFrame:(CGRect)frame withScreen:(UIScreen *)screen;',
+     '- (id)   initWithFrame:(CGRect)frame withScreen:(UIScreen *)screen windowScene:(UIWindowScene *)scene;')
+c = ios / 'XBMCController.mm'
+edit(c, '- (id)initWithFrame:(CGRect)frame withScreen:(UIScreen *)screen\n',
+     '- (id)initWithFrame:(CGRect)frame withScreen:(UIScreen *)screen windowScene:(UIWindowScene *)scene\n')
+edit(c, '''  m_window = [[UIWindow alloc] initWithFrame:frame];
+  [m_window setRootViewController:self];
+  m_window.screen = screen;
+''', '''  if (scene)
+  {
+    // UIScene lifecycle: the window belongs to the scene and takes its size from it
+    m_window = [[UIWindow alloc] initWithWindowScene:scene];
+    m_window.frame = scene.coordinateSpace.bounds;
+  }
+  else
+  {
+    m_window = [[UIWindow alloc] initWithFrame:frame];
+    m_window.screen = screen;
+  }
+  [m_window setRootViewController:self];
+''')
+edit(c, '  m_window.screen = screen;\n  [view setFrame:m_window.frame];',
+     '  if (!m_window.windowScene)\n    m_window.screen = screen;\n  [view setFrame:m_window.frame];')
+
+# --- App delegate: lifecycle handlers keep working on g_xbmcController; the scene delegate forwards to them
+h = ios / 'XBMCApplication.h'
+edit(h, '@interface XBMCApplicationDelegate : UIResponder <UIApplicationDelegate>\n@end',
+     '@interface XBMCApplicationDelegate : UIResponder <UIApplicationDelegate>\n@end\n\n'
+     '@interface XBMCSceneDelegate : UIResponder <UIWindowSceneDelegate>\n@property(nonatomic, strong) UIWindow* window;\n@end')
+m = ios / 'XBMCApplication.mm'
+edit(m, '@implementation XBMCApplicationDelegate\n{\n  XBMCController* m_xbmcController;\n}\n', '@implementation XBMCApplicationDelegate\n')
+text = m.read_bytes().decode()
+assert text.count('m_xbmcController') == 8, text.count('m_xbmcController')
+text = text.replace('''  UIScreen *currentScreen = [UIScreen mainScreen];
+
+  m_xbmcController = [[XBMCController alloc] initWithFrame: [currentScreen bounds] withScreen:currentScreen];
+  [m_xbmcController startAnimation];
+  [self registerScreenNotifications:YES];
+''', '''
+  // the controller and its window are created in -[XBMCSceneDelegate scene:willConnectToSession:options:]
+  [self registerScreenNotifications:YES];
+''').replace('m_xbmcController', 'g_xbmcController')
+assert 'm_xbmcController' not in text
+scene = r'''
+@implementation XBMCSceneDelegate
+
+- (void)scene:(UIScene*)scene willConnectToSession:(UISceneSession*)session options:(UISceneConnectionOptions*)connectionOptions
+{
+  PRINT_SIGNATURE();
+
+  if (![scene isKindOfClass:UIWindowScene.class] || g_xbmcController)
+    return;
+
+  UIWindowScene* windowScene = static_cast<UIWindowScene*>(scene);
+  XBMCController* controller = [[XBMCController alloc] initWithFrame:windowScene.coordinateSpace.bounds
+                                                          withScreen:windowScene.screen
+                                                         windowScene:windowScene];
+  self.window = controller.view.window;
+  [controller startAnimation];
+}
+
+// Scene events go to the handlers Kodi already uses for the classic app lifecycle.
+- (XBMCApplicationDelegate*)appDelegate
+{
+  return static_cast<XBMCApplicationDelegate*>(UIApplication.sharedApplication.delegate);
+}
+
+- (void)sceneDidBecomeActive:(UIScene*)scene
+{
+  [self.appDelegate applicationDidBecomeActive:UIApplication.sharedApplication];
+}
+
+- (void)sceneWillResignActive:(UIScene*)scene
+{
+  [self.appDelegate applicationWillResignActive:UIApplication.sharedApplication];
+}
+
+- (void)sceneDidEnterBackground:(UIScene*)scene
+{
+  [self.appDelegate applicationDidEnterBackground:UIApplication.sharedApplication];
+}
+
+- (void)sceneWillEnterForeground:(UIScene*)scene
+{
+  [self.appDelegate applicationWillEnterForeground:UIApplication.sharedApplication];
+}
+
+@end
+
+'''
+marker = '\nstatic void SigPipeHandler'
+assert text.count(marker) == 1
+m.write_bytes(text.replace(marker, scene + marker).encode())
+
+# --- Info.plist: scene manifest (single window scene, no multiple windows)
+edit(ios / 'Info.plist.in', '\t<key>CFBundleVersion</key>', '''\t<key>UIApplicationSceneManifest</key>
+	<dict>
+		<key>UIApplicationSupportsMultipleScenes</key>
+		<false/>
+		<key>UISceneConfigurations</key>
+		<dict>
+			<key>UIWindowSceneSessionRoleApplication</key>
+			<array>
+				<dict>
+					<key>UISceneConfigurationName</key>
+					<string>Default Configuration</string>
+					<key>UISceneDelegateClassName</key>
+					<string>XBMCSceneDelegate</string>
+				</dict>
+			</array>
+		</dict>
+	</dict>
+	<key>CFBundleVersion</key>''')
+
+# --- Deployment target 12 -> 15
+edit(root / 'tools/depends/configure.ac', '            target_minver="12.0"', '            target_minver="15.0"')
+print('scene patch applied')
