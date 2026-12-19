@@ -48,13 +48,17 @@ jobs:
         run: |
           cd "$KODI/tools/depends"
           ./bootstrap 2>&1 | tee "$GITHUB_WORKSPACE/logs/bootstrap.log"
-          ./configure --host=aarch64-apple-darwin --with-platform=ios --enable-debug=no \
+          # autoconf 2.72 would otherwise add -std=gnu23 to CC, which breaks meson/gmp/openssl probes
+          ./configure ac_cv_prog_cc_c23=no --host=aarch64-apple-darwin --with-platform=ios --enable-debug=no \
             --prefix="$DEPENDS" --with-tarballs="$TARBALLS" 2>&1 | tee "$GITHUB_WORKSPACE/logs/configure.log"
       - name: Build depends
         run: |
           cd "$KODI/tools/depends"
-          make -k -j"$(sysctl -n hw.ncpu)" 2>&1 | tee "$GITHUB_WORKSPACE/logs/depends.log"
-          grep -q "Dependencies built successfully" "$GITHUB_WORKSPACE/logs/depends.log"
+          cp "$GITHUB_WORKSPACE"/deps/*.tar.gz "$TARBALLS"/
+          # first pass keeps going to surface every failure; second pass must succeed
+          make -k -j"$(sysctl -n hw.ncpu)" 2>&1 | tee "$GITHUB_WORKSPACE/logs/depends.log" || true
+          make -j"$(sysctl -n hw.ncpu)" 2>&1 | tee "$GITHUB_WORKSPACE/logs/depends2.log"
+          grep -q "Dependencies built successfully" "$GITHUB_WORKSPACE/logs/depends2.log"
       - name: Save depends cache
         if: always() && steps.cache.outcome == 'success'
         uses: actions/cache/save@v4

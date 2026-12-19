@@ -143,3 +143,11 @@ edit(root / 'tools/depends/native/libpng/Makefile', '$(TARBALLS_LOCATION)/$(ARCH
      "$(TARBALLS_LOCATION)/$(ARCHIVE)\n\tcd $(PLATFORM); perl -pi -e 's/^\\s*#\\s*include\\s*<fp\\.h>/#include <math.h>/' pngpriv.h\n")
 # cmake's bundled zlib has the same fdopen clash as the zlib above.
 edit(root / 'tools/depends/native/cmake/Makefile', 'CFLAGS="$(NATIVE_CFLAGS)" \\', 'CFLAGS="$(NATIVE_CFLAGS) -include stdio.h" \\')
+# Target libpng 1.6.37: same <fp.h> problem.
+edit(root / 'tools/depends/target/libpng/Makefile', '$(TARBALLS_LOCATION)/$(ARCHIVE)\n',
+     "$(TARBALLS_LOCATION)/$(ARCHIVE)\n\tcd $(PLATFORM); perl -pi -e 's/^\\s*#\\s*include\\s*<fp\\.h>/#include <math.h>/' pngpriv.h\n")
+# libffi 3.4.2's arm64 assembly is rejected by clang 21 ("invalid CFI advance_loc expression"); 3.4.6 builds. The tarball ships in deps/.
+edit(root / 'tools/depends/target/libffi/LIBFFI-VERSION', 'VERSION=3.4.2', 'VERSION=3.4.6')
+edit(root / 'tools/depends/target/libffi/LIBFFI-VERSION',
+     'SHA512=31bad35251bf5c0adb998c88ff065085ca6105cf22071b9bd4b5d5d69db4fadf16cadeec9baca944c4bb97b619b035bb8279de8794b922531fddeb0779eb7fb1',
+     'SHA512=033d2600e879b83c6bce0eb80f69c5f32aa775bf2e962c9d39fbd21226fa19d1e79173d8eaa0d0157014d54509ea73315ad86842356fc3a303c0831c94c6ab39')
