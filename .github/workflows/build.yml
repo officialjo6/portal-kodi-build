@@ -58,7 +58,7 @@ jobs:
           # first pass keeps going to surface every failure; second pass must succeed
           make -k -j"$(sysctl -n hw.ncpu)" 2>&1 | tee "$GITHUB_WORKSPACE/logs/depends.log" || true
           make -j"$(sysctl -n hw.ncpu)" 2>&1 | tee "$GITHUB_WORKSPACE/logs/depends2.log"
-          grep -q "Dependencies built successfully" "$GITHUB_WORKSPACE/logs/depends2.log"
+          test -f target/.installed-iphoneos*-target-release   # the top-level makefile prints success even when a library failed
       - name: Save depends cache
         if: always() && steps.cache.outcome == 'success'
         uses: actions/cache/save@v4
