@@ -140,6 +140,6 @@ edit(root / 'tools/depends/native/cmake/Makefile', 'CONFIGURE=./bootstrap --pref
 edit(root / 'tools/depends/native/zlib/Makefile', 'CFLAGS="$(NATIVE_CFLAGS)" ./configure', 'CFLAGS="$(NATIVE_CFLAGS) -include stdio.h" ./configure')
 # libpng 1.6.37 (native tool build) includes the long-gone <fp.h> on Apple platforms.
 edit(root / 'tools/depends/native/libpng/Makefile', '$(TARBALLS_LOCATION)/$(ARCHIVE)\n',
-     "$(TARBALLS_LOCATION)/$(ARCHIVE)\n\tcd $(PLATFORM); perl -pi -e 's/^\\s*#\\s*include\\s*<fp\\.h>//' pngpriv.h\n")
+     "$(TARBALLS_LOCATION)/$(ARCHIVE)\n\tcd $(PLATFORM); perl -pi -e 's/^\\s*#\\s*include\\s*<fp\\.h>/#include <math.h>/' pngpriv.h\n")
 # cmake's bundled zlib has the same fdopen clash as the zlib above.
 edit(root / 'tools/depends/native/cmake/Makefile', 'CFLAGS="$(NATIVE_CFLAGS)" \\', 'CFLAGS="$(NATIVE_CFLAGS) -include stdio.h" \\')

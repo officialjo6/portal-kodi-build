@@ -38,9 +38,12 @@ jobs:
           path: |
             /Users/Shared/xbmc-depends
             /Users/Shared/xbmc-tarballs
-            kodi/tools/depends
-          key: depends-${{ hashFiles('scripts/apply_scene_patch.py', '.github/workflows/build.yml') }}-v1
-          restore-keys: depends-
+            kodi/tools/depends/native/*/arm-osx-native
+            kodi/tools/depends/native/*/.installed-arm-osx-native
+            kodi/tools/depends/target/*/iphoneos*
+            kodi/tools/depends/target/*/.installed-iphoneos*
+          key: depends-v2-never-matches-${{ github.run_id }}
+          restore-keys: depends-v2-
       - name: Configure depends
         run: |
           cd "$KODI/tools/depends"
@@ -53,14 +56,17 @@ jobs:
           make -k -j"$(sysctl -n hw.ncpu)" 2>&1 | tee "$GITHUB_WORKSPACE/logs/depends.log"
           grep -q "Dependencies built successfully" "$GITHUB_WORKSPACE/logs/depends.log"
       - name: Save depends cache
-        if: success() && steps.cache.outputs.cache-hit != 'true'
+        if: always() && steps.cache.outcome == 'success'
         uses: actions/cache/save@v4
         with:
           path: |
             /Users/Shared/xbmc-depends
             /Users/Shared/xbmc-tarballs
-            kodi/tools/depends
-          key: depends-${{ hashFiles('scripts/apply_scene_patch.py', '.github/workflows/build.yml') }}-v1
+            kodi/tools/depends/native/*/arm-osx-native
+            kodi/tools/depends/native/*/.installed-arm-osx-native
+            kodi/tools/depends/target/*/iphoneos*
+            kodi/tools/depends/target/*/.installed-iphoneos*
+          key: depends-v2-${{ github.run_id }}
       - name: Generate Xcode project
         run: |
           mkdir -p "$BUILD"
