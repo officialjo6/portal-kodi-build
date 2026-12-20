@@ -214,16 +214,32 @@ edit(gl_m, '''  auto frame = currentScreen.bounds;
   }
 ''')
 
-# --- no safe-area insets in the GUI: the skin draws its own margins. Stock code applied the window's safe area (and
-# kept a stale value when it became zero), which on the iPhone Duo's outer screen shoved and shrank the whole UI
-# (content started ~15% in from the left and was 14% narrower) and left stale insets after fold/unfold.
-edit(ctl_m, """  // apply safe area to Kodi GUI
-  UIEdgeInsets __block insets;""", """  // Portal: the skin draws its own margins, so Kodi gets no GUI insets on the built-in screen.
-  guiInsets = EdgeInsets{};
-  if (YES)
+# --- GUI insets: on the Duo-shaped screens (aspect < 1.6) the skin draws its own side/top margins, so only the bottom
+# (home indicator) inset is kept; phones keep the full safe area (notch). A zero safe area also clears old insets.
+edit(ctl_m, """  UIEdgeInsets __block insets;
+  auto getInsets = ^{
+    insets = m_window.safeAreaInsets;
+  };""", """  UIEdgeInsets __block insets;
+  bool __block wide = false;
+  auto getInsets = ^{
+    insets = m_window.safeAreaInsets;
+    CGSize sz = m_window.bounds.size;
+    wide = sz.height > 0 && sz.width / sz.height < 1.6;
+  };""")
+edit(ctl_m, """  if (UIEdgeInsetsEqualToEdgeInsets(insets, UIEdgeInsetsZero))
     return;
-  // apply safe area to Kodi GUI
-  UIEdgeInsets __block insets;""")
+""", """  if (UIEdgeInsetsEqualToEdgeInsets(insets, UIEdgeInsetsZero))
+  {
+    guiInsets = EdgeInsets{};
+    return;
+  }
+""")
+edit(ctl_m, """  guiInsets = EdgeInsets(insets.left * scale, insets.top * scale, insets.right * scale,
+                         insets.bottom * scale);""", """  if (wide)
+    guiInsets = EdgeInsets(0, 0, 0, insets.bottom * scale);
+  else
+    guiInsets = EdgeInsets(insets.left * scale, insets.top * scale, insets.right * scale,
+                           insets.bottom * scale);""")
 
 # --- controller: keep GL view == view bounds, tell Kodi when the size changes
 edit(ctl_h, '- (void)setGUIInsetsFromMainThread:(BOOL)isMainThread;',
@@ -253,6 +269,20 @@ edit(ctl_m, '''-(void)viewDidLoad
 {
   if (!m_glView || !self.isViewLoaded)
     return;
+  // Fold/unfold: the window kept the first screen's size (UI cropped 1.4x / shrunk 0.71x), so pin it to the screen
+  // the scene is on now.
+  if (UIWindowScene* ws = m_window.windowScene)
+  {
+    CGRect target = ws.screen.bounds;
+    if (target.size.width > 0 && target.size.height > 0 && !CGRectEqualToRect(m_window.frame, target))
+    {
+      NSLog(@"[scene] window %@ -> screen %@", NSStringFromCGRect(m_window.frame), NSStringFromCGRect(target));
+      m_window.frame = target;
+      self.view.frame = m_window.bounds;
+      [self.view layoutIfNeeded];
+      [self setGUIInsetsFromMainThread:YES];
+    }
+  }
   [m_glView resizeFrameBuffer];
   if (g_xbmcController == self && m_glView.isXBMCAlive)
   {
