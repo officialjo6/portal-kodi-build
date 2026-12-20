@@ -243,7 +243,7 @@ edit(ctl_m, """  guiInsets = EdgeInsets(insets.left * scale, insets.top * scale,
 
 # --- controller: keep GL view == view bounds, tell Kodi when the size changes
 edit(ctl_h, '- (void)setGUIInsetsFromMainThread:(BOOL)isMainThread;',
-     '- (void)setGUIInsetsFromMainThread:(BOOL)isMainThread;\n- (void)syncGLViewToViewBounds;')
+     '- (void)setGUIInsetsFromMainThread:(BOOL)isMainThread;\n- (void)syncGLViewToViewBounds;\n- (void)pinWindowToScreen;')
 edit(ctl_m, '''-(void)viewDidLoad
 {
   [super viewDidLoad];
@@ -258,31 +258,55 @@ edit(ctl_m, '''-(void)viewDidLoad
   {
     s_sizeWatch = [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer* timer) {
       if (g_xbmcController)
+      {
+        [g_xbmcController pinWindowToScreen];
         [g_xbmcController syncGLViewToViewBounds];
+      }
     }];
   }
 }
 //--------------------------------------------------------------
 // UIScene: the window (and so this view) changes size with the scene (fold/unfold, split view...).
 // The GL drawable and Kodi's display resolution always follow the view, never UIScreen modes.
+// Fold/unfold: the window kept the first screen's size (UI cropped 1.4x / shrunk 0.71x). Called only from the timer,
+// never from inside a layout pass, and only after the mismatch was seen on two ticks in a row (so a normal UIKit
+// transition is left alone).
+- (void)pinWindowToScreen
+{
+  static CGRect s_seen;
+  if (!m_glView || !self.isViewLoaded)
+    return;
+  UIWindowScene* ws = m_window.windowScene;
+  if (!ws || ws.activationState != UISceneActivationStateForegroundActive)
+    return;
+  CGRect target = ws.screen.bounds;
+  if (target.size.width <= 0 || target.size.height <= 0 || CGRectEqualToRect(m_window.frame, target))
+  {
+    s_seen = CGRectZero;
+    return;
+  }
+  if (!CGRectEqualToRect(s_seen, target))
+  {
+    s_seen = target;
+    return;
+  }
+  s_seen = CGRectZero;
+  @try
+  {
+    NSLog(@"[scene] window %@ -> screen %@", NSStringFromCGRect(m_window.frame), NSStringFromCGRect(target));
+    m_window.frame = target;
+    [self setGUIInsetsFromMainThread:YES];
+  }
+  @catch (NSException* e)
+  {
+    NSLog(@"[scene] pin failed: %@", e);
+  }
+}
+//--------------------------------------------------------------
 - (void)syncGLViewToViewBounds
 {
   if (!m_glView || !self.isViewLoaded)
     return;
-  // Fold/unfold: the window kept the first screen's size (UI cropped 1.4x / shrunk 0.71x), so pin it to the screen
-  // the scene is on now.
-  if (UIWindowScene* ws = m_window.windowScene)
-  {
-    CGRect target = ws.screen.bounds;
-    if (target.size.width > 0 && target.size.height > 0 && !CGRectEqualToRect(m_window.frame, target))
-    {
-      NSLog(@"[scene] window %@ -> screen %@", NSStringFromCGRect(m_window.frame), NSStringFromCGRect(target));
-      m_window.frame = target;
-      self.view.frame = m_window.bounds;
-      [self.view layoutIfNeeded];
-      [self setGUIInsetsFromMainThread:YES];
-    }
-  }
   [m_glView resizeFrameBuffer];
   if (g_xbmcController == self && m_glView.isXBMCAlive)
   {
