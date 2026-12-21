@@ -971,3 +971,98 @@ edit(app, '''      if (frameTime.count() < noRenderFrameTime)
 # (4) NSTimer in viewDidLoad: intentionally NOT changed (2 Hz, compare-only; negligible). Revisit after fold fix.
 # (5) VideoSyncIos: no busy-wait (CEventGroup wait); display link only exists if videoplayer.usedisplayasclock
 #     (default false). RenderSystemGLES::PresentRender already sleeps 40 ms when nothing was drawn. No change.
+
+# --- fold diag v2: native writes Documents/portal_fold.log itself (kodi.log is rotated at launch and the Python
+# copy never saw a line). Scene lifecycle + geometry with the process id, so relaunch vs resize is unambiguous.
+edit(ctl_m, '\n@implementation XBMCController', r'''
+#include <unistd.h>
+
+void PortalFoldLog(NSString* text)
+{
+  @autoreleasepool
+  {
+    @try
+    {
+      static NSString* path;
+      static NSDateFormatter* fmt;
+      static dispatch_once_t once;
+      dispatch_once(&once, ^{
+        NSString* dir = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+        path = [dir stringByAppendingPathComponent:@"portal_fold.log"];
+        fmt = [[NSDateFormatter alloc] init];
+        fmt.dateFormat = @"HH:mm:ss.SSS";
+      });
+      if (!path)
+        return;
+      NSFileManager* fm = NSFileManager.defaultManager;
+      if ([[fm attributesOfItemAtPath:path error:nil] fileSize] > 300000)
+        [fm removeItemAtPath:path error:nil];
+      NSString* line = [NSString stringWithFormat:@"%@ pid=%d %@\n", [fmt stringFromDate:NSDate.date], getpid(), text];
+      NSFileHandle* h = [NSFileHandle fileHandleForWritingAtPath:path];
+      if (!h)
+      {
+        [line writeToFile:path atomically:NO encoding:NSUTF8StringEncoding error:nil];
+        return;
+      }
+      [h seekToEndOfFile];
+      [h writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
+      [h closeFile];
+    }
+    @catch (NSException* e)
+    {
+    }
+  }
+}
+
+@implementation XBMCController''')
+edit(ctl_m, '    CLog::Log(LOGINFO, "[fold] {}: {}", tag.UTF8String, s.UTF8String);',
+     '    CLog::Log(LOGINFO, "[fold] {}: {}", tag.UTF8String, s.UTF8String);\n    PortalFoldLog([NSString stringWithFormat:@"%@: %@", tag, s]);')
+edit(ctl_h, '- (void)logGeometry:(NSString*)tag;', '- (void)logGeometry:(NSString*)tag;\n- (void)portalWatch;')
+# the 0.5 s timer: log geometry and, only when the root view differs from its window, resize the VIEW (never the window)
+edit(ctl_m, '''- (void)logGeometry:(NSString*)tag
+{''', '''- (void)portalWatch
+{
+  @try
+  {
+    [self logGeometry:@"timer"];
+    if (m_window && self.isViewLoaded && !m_window.hidden)
+    {
+      CGSize ws = m_window.bounds.size;
+      CGSize vs = self.view.bounds.size;
+      if (ws.width > 0 && ws.height > 0 && (fabs(ws.width - vs.width) > 1 || fabs(ws.height - vs.height) > 1))
+      {
+        PortalFoldLog([NSString stringWithFormat:@"fix: view %@ -> window %@", NSStringFromCGSize(vs), NSStringFromCGSize(ws)]);
+        self.view.frame = CGRectMake(0, 0, ws.width, ws.height);
+      }
+    }
+  }
+  @catch (NSException* e)
+  {
+    PortalFoldLog([NSString stringWithFormat:@"portalWatch threw %@", e.reason]);
+  }
+}
+//--------------------------------------------------------------
+- (void)logGeometry:(NSString*)tag
+{''')
+edit(ctl_m, '''      if (g_xbmcController)
+        [g_xbmcController syncGLViewToViewBounds];''', '''      if (g_xbmcController)
+      {
+        [g_xbmcController portalWatch];
+        [g_xbmcController syncGLViewToViewBounds];
+      }''')
+# scene delegate lifecycle
+edit(m, '@implementation XBMCSceneDelegate', 'void PortalFoldLog(NSString* text);\n\n@implementation XBMCSceneDelegate')
+edit(m, '  NSLog(@"[scene] willConnect scene=%@ existing controller=%@", scene, g_xbmcController);',
+     '  NSLog(@"[scene] willConnect scene=%@ existing controller=%@", scene, g_xbmcController);\n'
+     '  PortalFoldLog([NSString stringWithFormat:@"willConnect scene=%@ existing=%d", scene, g_xbmcController != nil]);')
+edit(m, '  NSLog(@"[scene] didDisconnect %@", scene);', '  NSLog(@"[scene] didDisconnect %@", scene);\n  PortalFoldLog([NSString stringWithFormat:@"didDisconnect %@", scene]);')
+for _n in ('sceneDidBecomeActive', 'sceneWillResignActive', 'sceneDidEnterBackground', 'sceneWillEnterForeground'):
+    edit(m, '- (void)%s:(UIScene*)scene\n{\n' % _n,
+         '- (void)%s:(UIScene*)scene\n{\n  PortalFoldLog(@"%s");\n  [g_xbmcController logGeometry:@"%s"];\n' % (_n, _n, _n))
+edit(m, '''             traitCollection:(UITraitCollection*)previousTraitCollection
+{
+  [g_xbmcController syncGLViewToViewBounds];''', '''             traitCollection:(UITraitCollection*)previousTraitCollection
+{
+  PortalFoldLog(@"didUpdateCoordinateSpace");
+  [g_xbmcController logGeometry:@"didUpdateCoordinateSpace"];
+  [g_xbmcController syncGLViewToViewBounds];''')
