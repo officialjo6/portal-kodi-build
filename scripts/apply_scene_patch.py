@@ -871,3 +871,103 @@ edit(ctl_m, '''- (void)syncGLViewToViewBounds
     return;
   [self logGeometry:@"sync"];
 ''')
+
+# --- Portal: thermal/low-power aware menu cap (never during video) + slower background loop
+winsys = root / 'xbmc/windowing/ios/WinSystemIOS.mm'
+app = root / 'xbmc/application/Application.cpp'
+winsys = root / 'xbmc/windowing/ios/WinSystemIOS.mm'
+
+# --- (1) thermal state -> menu cap, computed in ObjC, cached in an atomic (the loop never calls into ObjC).
+# Nominal/Fair = 33 ms (30 fps, same as today), Serious = 50 ms (20 fps), Critical = 66 ms (15 fps),
+# Low Power Mode = at least 50 ms. Applies only to the non-video branch added by apply_scene_patch.py.
+edit(winsys, '\nvoid CWinSystemIOS::PresentRenderImpl(bool rendered)', r'''
+// Portal: GUI frame-interval cap (ms) for menus/browse, driven by thermal state / Low Power Mode.
+#include <atomic>
+static std::atomic<int> s_portalMenuCapMs{33};
+
+static void PortalUpdateMenuCap()
+{
+  NSProcessInfo* pi = NSProcessInfo.processInfo;
+  int ms = 33;
+  switch (pi.thermalState)
+  {
+    case NSProcessInfoThermalStateSerious:
+      ms = 50;
+      break;
+    case NSProcessInfoThermalStateCritical:
+      ms = 66;
+      break;
+    default:
+      break;
+  }
+  if (pi.lowPowerModeEnabled && ms < 50)
+    ms = 50;
+  s_portalMenuCapMs.store(ms);
+}
+
+int PortalMenuFrameCapMs()
+{
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    PortalUpdateMenuCap();
+    NSNotificationCenter* nc = NSNotificationCenter.defaultCenter;
+    [nc addObserverForName:NSProcessInfoThermalStateDidChangeNotification object:nil queue:nil
+                usingBlock:^(NSNotification*) { PortalUpdateMenuCap(); }];
+    [nc addObserverForName:NSProcessInfoPowerStateDidChangeNotification object:nil queue:nil
+                usingBlock:^(NSNotification*) { PortalUpdateMenuCap(); }];
+  });
+  return s_portalMenuCapMs.load();
+}
+
+void CWinSystemIOS::PresentRenderImpl(bool rendered)''')
+
+# declare it for the shared Application.cpp (only compiled-in on iOS/tvOS)
+edit(app, '\nvoid CApplication::Render()\n{', '''
+#ifdef TARGET_DARWIN_EMBEDDED
+int PortalMenuFrameCapMs(); // WinSystemIOS.mm
+#endif
+
+void CApplication::Render()
+{''')
+
+# Replace the fixed 33 ms menu cap (added by apply_scene_patch.py) with the thermal-aware one,
+
+edit(app, '''      if (!GetComponent<CApplicationPlayer>()->IsPlayingVideo())
+      {
+        const auto spent = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - lastFrameTime).count();
+        if (spent < 33)
+          KODI::TIME::Sleep(std::chrono::milliseconds(33 - spent));
+      }''', '''      {
+        const auto player = GetComponent<CApplicationPlayer>();
+        long long capMs = 0; // 0 = no cap: never set while video plays or is paused
+        if (!player->IsPlayingVideo())
+        {
+#ifdef TARGET_DARWIN_EMBEDDED
+          capMs = PortalMenuFrameCapMs();
+#else
+          capMs = 33;
+#endif
+        }
+        if (capMs > 0)
+        {
+          const auto spent = std::chrono::duration_cast<std::chrono::milliseconds>(
+              std::chrono::steady_clock::now() - lastFrameTime).count();
+          if (spent < capMs)
+            KODI::TIME::Sleep(std::chrono::milliseconds(capMs - spent));
+        }
+      }''')
+
+# --- (2) backgrounded/inactive: GUI render already stops (SetRenderGUI(false) via pauseAnimation), but the loop
+# still spins Process()+FrameMove at ~66 Hz. Slow it to 20 Hz when no video is playing (video is paused on
+# inactive by becomeInactive, so IsPlayingVideo is true there -> keeps 15 ms, unchanged).
+edit(app, '''      if (frameTime.count() < noRenderFrameTime)
+        KODI::TIME::Sleep(std::chrono::milliseconds(noRenderFrameTime - frameTime.count()));''',
+     '''      const unsigned int idleMs =
+          GetComponent<CApplicationPlayer>()->IsPlayingVideo() ? noRenderFrameTime : 50;
+      if (frameTime.count() < idleMs)
+        KODI::TIME::Sleep(std::chrono::milliseconds(idleMs - frameTime.count()));''')
+
+# (4) NSTimer in viewDidLoad: intentionally NOT changed (2 Hz, compare-only; negligible). Revisit after fold fix.
+# (5) VideoSyncIos: no busy-wait (CEventGroup wait); display link only exists if videoplayer.usedisplayasclock
+#     (default false). RenderSystemGLES::PresentRender already sleeps 40 ms when nothing was drawn. No change.
