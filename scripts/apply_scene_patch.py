@@ -819,3 +819,55 @@ edit(root / 'xbmc/application/Application.cpp', '''      Render();
       }
     }
     else if (!renderGUI)''')
+
+# --- fold/unfold: a scene window must resize its root/transition view with the scene. Kodi's "turn off autoresizing"
+# (XBMCController.mm:582) leaves the root view and GL view at the first screen's size. No frame assignments here.
+edit(ctl_m, '''  /* Turn off autoresizing */
+  m_window.autoresizingMask = 0;
+  m_window.autoresizesSubviews = NO;
+''', '''  /* Turn off autoresizing (classic UIScreen windows only; a scene window follows its scene) */
+  if (!m_window.windowScene)
+  {
+    m_window.autoresizingMask = 0;
+    m_window.autoresizesSubviews = NO;
+  }
+''')
+
+# --- DIAG: log the geometry chain to Kodi's log ([fold] prefix) whenever it changes
+edit(ctl_h, '- (void)syncGLViewToViewBounds;', '- (void)syncGLViewToViewBounds;\n- (void)logGeometry:(NSString*)tag;')
+edit(ctl_m, '''- (void)syncGLViewToViewBounds
+{
+  if (!m_glView || !self.isViewLoaded)
+    return;
+''', '''- (void)logGeometry:(NSString*)tag
+{
+  @try
+  {
+    UIWindowScene* ws = m_window.windowScene;
+    UIScreen* sc = ws.screen ?: UIScreen.mainScreen;
+    NSMutableString* chain = [NSMutableString string];
+    for (UIView* v = m_glView; v; v = v.superview)
+      [chain appendFormat:@"%@%@ ", NSStringFromClass(v.class), NSStringFromCGRect(v.frame)];
+    NSString* s = [NSString stringWithFormat:
+        @"window f=%@ autoresizeSubviews=%d | sceneSpace=%@ | scene.screen b=%@ | main b=%@ | viewB=%@ | glB=%@ | chain=%@",
+        NSStringFromCGRect(m_window.frame), m_window.autoresizesSubviews,
+        NSStringFromCGRect(ws.coordinateSpace.bounds), NSStringFromCGRect(sc.bounds),
+        NSStringFromCGRect(UIScreen.mainScreen.bounds), NSStringFromCGRect(self.view.bounds),
+        NSStringFromCGRect(m_glView.bounds), chain];
+    static NSString* last;
+    if ([s isEqualToString:last])
+      return;
+    last = s;
+    CLog::Log(LOGINFO, "[fold] {}: {}", tag.UTF8String, s.UTF8String);
+  }
+  @catch (NSException* e)
+  {
+  }
+}
+//--------------------------------------------------------------
+- (void)syncGLViewToViewBounds
+{
+  if (!m_glView || !self.isViewLoaded)
+    return;
+  [self logGeometry:@"sync"];
+''')
