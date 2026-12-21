@@ -214,36 +214,20 @@ edit(gl_m, '''  auto frame = currentScreen.bounds;
   }
 ''')
 
-# --- GUI insets: on the Duo-shaped screens (aspect < 1.6) the skin draws its own side/top margins, so only the bottom
-# (home indicator) inset is kept; phones keep the full safe area (notch). A zero safe area also clears old insets.
-edit(ctl_m, """  UIEdgeInsets __block insets;
-  auto getInsets = ^{
-    insets = m_window.safeAreaInsets;
-  };""", """  UIEdgeInsets __block insets;
-  bool __block wide = false;
-  auto getInsets = ^{
-    insets = m_window.safeAreaInsets;
-    CGSize sz = m_window.bounds.size;
-    wide = sz.height > 0 && sz.width / sz.height < 1.6;
-  };""")
-edit(ctl_m, """  if (UIEdgeInsetsEqualToEdgeInsets(insets, UIEdgeInsetsZero))
+# --- no safe-area insets in the GUI: the skin draws its own margins. Stock code applied the window's safe area (and
+# kept a stale value when it became zero), which on the iPhone Duo's outer screen shoved and shrank the whole UI
+# (content started ~15% in from the left and was 14% narrower) and left stale insets after fold/unfold.
+edit(ctl_m, """  // apply safe area to Kodi GUI
+  UIEdgeInsets __block insets;""", """  // Portal: the skin draws its own margins, so Kodi gets no GUI insets on the built-in screen.
+  guiInsets = EdgeInsets{};
+  if (YES)
     return;
-""", """  if (UIEdgeInsetsEqualToEdgeInsets(insets, UIEdgeInsetsZero))
-  {
-    guiInsets = EdgeInsets{};
-    return;
-  }
-""")
-edit(ctl_m, """  guiInsets = EdgeInsets(insets.left * scale, insets.top * scale, insets.right * scale,
-                         insets.bottom * scale);""", """  if (wide)
-    guiInsets = EdgeInsets(0, 0, 0, insets.bottom * scale);
-  else
-    guiInsets = EdgeInsets(insets.left * scale, insets.top * scale, insets.right * scale,
-                           insets.bottom * scale);""")
+  // apply safe area to Kodi GUI
+  UIEdgeInsets __block insets;""")
 
 # --- controller: keep GL view == view bounds, tell Kodi when the size changes
 edit(ctl_h, '- (void)setGUIInsetsFromMainThread:(BOOL)isMainThread;',
-     '- (void)setGUIInsetsFromMainThread:(BOOL)isMainThread;\n- (void)syncGLViewToViewBounds;\n- (void)pinWindowToScreen;')
+     '- (void)setGUIInsetsFromMainThread:(BOOL)isMainThread;\n- (void)syncGLViewToViewBounds;')
 edit(ctl_m, '''-(void)viewDidLoad
 {
   [super viewDidLoad];
@@ -258,51 +242,13 @@ edit(ctl_m, '''-(void)viewDidLoad
   {
     s_sizeWatch = [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer* timer) {
       if (g_xbmcController)
-      {
-        [g_xbmcController pinWindowToScreen];
         [g_xbmcController syncGLViewToViewBounds];
-      }
     }];
   }
 }
 //--------------------------------------------------------------
 // UIScene: the window (and so this view) changes size with the scene (fold/unfold, split view...).
 // The GL drawable and Kodi's display resolution always follow the view, never UIScreen modes.
-// Fold/unfold: the window kept the first screen's size (UI cropped 1.4x / shrunk 0.71x). Called only from the timer,
-// never from inside a layout pass, and only after the mismatch was seen on two ticks in a row (so a normal UIKit
-// transition is left alone).
-- (void)pinWindowToScreen
-{
-  static CGRect s_seen;
-  if (!m_glView || !self.isViewLoaded)
-    return;
-  UIWindowScene* ws = m_window.windowScene;
-  if (!ws || ws.activationState != UISceneActivationStateForegroundActive)
-    return;
-  CGRect target = ws.screen.bounds;
-  if (target.size.width <= 0 || target.size.height <= 0 || CGRectEqualToRect(m_window.frame, target))
-  {
-    s_seen = CGRectZero;
-    return;
-  }
-  if (!CGRectEqualToRect(s_seen, target))
-  {
-    s_seen = target;
-    return;
-  }
-  s_seen = CGRectZero;
-  @try
-  {
-    NSLog(@"[scene] window %@ -> screen %@", NSStringFromCGRect(m_window.frame), NSStringFromCGRect(target));
-    m_window.frame = target;
-    [self setGUIInsetsFromMainThread:YES];
-  }
-  @catch (NSException* e)
-  {
-    NSLog(@"[scene] pin failed: %@", e);
-  }
-}
-//--------------------------------------------------------------
 - (void)syncGLViewToViewBounds
 {
   if (!m_glView || !self.isViewLoaded)
@@ -858,3 +804,18 @@ edit(m, '- (void)sceneWillEnterForeground:(UIScene*)scene', '''- (void)sceneDidD
 }
 
 - (void)sceneWillEnterForeground:(UIScene*)scene''')
+
+
+# --- Portal: cap menu/browse redraws at ~30 fps to run cooler; playback keeps the uncapped loop (video pacing unchanged)
+edit(root / 'xbmc/application/Application.cpp', '''      Render();
+    }
+    else if (!renderGUI)''', '''      Render();
+      if (!GetComponent<CApplicationPlayer>()->IsPlayingVideo())
+      {
+        const auto spent = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - lastFrameTime).count();
+        if (spent < 33)
+          KODI::TIME::Sleep(std::chrono::milliseconds(33 - spent));
+      }
+    }
+    else if (!renderGUI)''')
